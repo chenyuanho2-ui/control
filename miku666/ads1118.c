@@ -1,0 +1,107 @@
+#include "ads1118.h"
+#include "spi.h" // ����CubeMX���ɵ�SPIͷ�ļ�
+#include <stdio.h>
+
+// �궨�����Ƭѡ���� PA4
+#define ADS1118_CS_LOW()   HAL_GPIO_WritePin(ADS_CS_GPIO_Port, ADS_CS_Pin, GPIO_PIN_RESET)
+#define ADS1118_CS_HIGH()  HAL_GPIO_WritePin(ADS_CS_GPIO_Port, ADS_CS_Pin, GPIO_PIN_SET)
+#define CAL_POINTS 11
+// X轴：测试温度（ADS1118采集到的值）
+static const float cal_measured[CAL_POINTS] = {0.0f, 10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f, 70.0f, 80.0f, 90.0f, 100.0f};
+// Y轴：实际温度（标准仪器测得的真实值）
+static const float cal_actual[CAL_POINTS]   = {0.0f, 10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f, 70.0f, 80.0f, 90.0f, 100.0f};
+
+
+// оƬ��ʼ��
+void ADS1118_Init(void) {
+    ADS1118_CS_HIGH(); // ȷ��Ƭѡ��ʼΪ�ߵ�ƽ
+    HAL_Delay(10);     // �ϵ���ʱ�ȴ�оƬ�ȶ�
+}
+
+
+uint16_t ADS1118_WriteRead(uint16_t config_cmd) {
+    uint8_t tx_data[2];
+    uint8_t rx_data[2];
+    uint16_t result = 0;
+
+    // STM32是小端模式，SPI发送需要大端（高位在前），因此拆分字节
+    tx_data[0] = (uint8_t)(config_cmd >> 8);
+    tx_data[1] = (uint8_t)(config_cmd & 0xFF);
+
+    ADS1118_CS_LOW(); // 拉低片选，开始通信
+    
+    // 使用HAL库自带的全双工SPI收发函数
+    HAL_SPI_TransmitReceive(&hspi1, tx_data, rx_data, 2, HAL_MAX_DELAY);
+    
+    ADS1118_CS_HIGH(); // 拉高片选，结束通信
+
+    // 组合接收到的高低字节
+    result = (rx_data[0] << 8) | rx_data[1];
+    
+    return result;
+}
+
+
+// 获取芯片内部温度 (用于冷端补偿)
+float ADS1118_GetInternalTemp(void) {
+    // 1. 发送配置，启动内部温度转换
+    ADS1118_WriteRead(CONFIG_TEMP_SENSOR);
+    
+    // 2. 充足延时，等待转换彻底完成
+    HAL_Delay(3); 
+    
+    // 3. 【关键修改】发送 0x0000 (NOP指令) 安全读取数据，不干扰芯片状态
+    uint16_t raw_data = ADS1118_WriteRead(0x0000); 
+    
+    int16_t temp_reg = (int16_t)raw_data >> 2;
+    return (float)temp_reg * 0.03125f;
+}
+
+// 获取热电偶两端的差分电压 (单位：毫伏 mV)
+float ADS1118_GetVoltage_mV(void) {
+    // 1. 发送配置，启动热电偶ADC转换
+    ADS1118_WriteRead(CONFIG_TC_ADC);
+    
+    // 2. 充足延时，等待转换彻底完成
+    HAL_Delay(3); 
+    
+    // 3. 【关键修改】发送 0x0000 (NOP指令) 安全读取数据
+    int16_t raw_data = (int16_t)ADS1118_WriteRead(0x0000);
+    
+    return (float)raw_data * 0.0078125f;
+}
+
+/* ads1118.c */
+
+
+
+/**
+ * @brief 11点分段线性插值校准
+ */
+float ADS1118_CalibrateTemp(float raw_temp) {
+    if (raw_temp <= cal_measured[0]) return cal_actual[0] + (cal_actual[1]-cal_actual[0])/(cal_measured[1]-cal_measured[0]) * (raw_temp - cal_measured[0]);
+    if (raw_temp >= cal_measured[CAL_POINTS-1]) return cal_actual[CAL_POINTS-1] + (cal_actual[CAL_POINTS-1]-cal_actual[CAL_POINTS-2])/(cal_measured[CAL_POINTS-1]-cal_measured[CAL_POINTS-2]) * (raw_temp - cal_measured[CAL_POINTS-1]);
+    
+    for (int i = 0; i < CAL_POINTS - 1; i++) {
+        if (raw_temp >= cal_measured[i] && raw_temp <= cal_measured[i+1]) {
+            return cal_actual[i] + (cal_actual[i+1] - cal_actual[i]) / (cal_measured[i+1] - cal_measured[i]) * (raw_temp - cal_measured[i]);
+        }
+    }
+    return raw_temp;
+}
+
+/**
+ * @brief 一阶低通滤波 (EMA)
+ * @param alpha 滤波系数 (0.01~0.3)，越小越平滑，控温建议 0.1
+ */
+float ADS1118_LowPassFilter(float curr_input) {
+    static float last_output = -999.0f;
+    const float alpha = 0.1f; 
+    
+    if (last_output == -999.0f) {
+        last_output = curr_input;
+        return curr_input;
+    }
+    last_output = alpha * curr_input + (1.0f - alpha) * last_output;
+    return last_output;
+}
